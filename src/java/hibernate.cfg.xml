@@ -16,11 +16,13 @@
         <property name="hibernate.show_sql">true</property>
 
         <!-- Auto create/update schema -->
-        
+        <property name="hibernate.hbm2ddl.auto">update</property>
 
         <!-- Entity mappings -->
         <mapping class="entity.User"/>
         <mapping class="entity.Chat"/>
         <mapping class="entity.FriendList"/>
+        <mapping class="entity.VerificationCode"/>
+        <mapping class="entity.AuthToken"/>
     </session-factory>
 </hibernate-configuration>
