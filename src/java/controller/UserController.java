@@ -6,7 +6,6 @@ import entity.User;
 import java.io.IOException;
 import java.util.Date;
 import javax.servlet.ServletException;
-import javax.servlet.annotation.MultipartConfig;
 import javax.servlet.annotation.WebServlet;
 import javax.servlet.http.HttpServlet;
 import javax.servlet.http.HttpServletRequest;
@@ -18,7 +17,6 @@ import org.hibernate.criterion.Restrictions;
 import org.hibernate.exception.ConstraintViolationException;
 import util.HibernateUtil;
 
-@MultipartConfig
 @WebServlet(
         name = "UserController",
         urlPatterns = {"/UserController"}

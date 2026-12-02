@@ -10,7 +10,7 @@
         <property name="hibernate.connection.driver_class">com.mysql.cj.jdbc.Driver</property>
         <property name="hibernate.connection.url">jdbc:mysql://localhost:3306/vibechat?useSSL=false&amp;allowPublicKeyRetrieval=true</property>
         <property name="hibernate.connection.username">root</property>
-        <property name="hibernate.connection.password">rash@20030105Idusara</property>
+        <property name="hibernate.connection.password">YOUR_DB_PASSWORD</property>
 
         <!-- Show SQL in console -->
         <property name="hibernate.show_sql">true</property>
