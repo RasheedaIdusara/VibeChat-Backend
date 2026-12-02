@@ -10,22 +10,30 @@ import javax.persistence.Id;
 import javax.persistence.JoinColumn;
 import javax.persistence.ManyToOne;
 import javax.persistence.Table;
+import javax.persistence.UniqueConstraint;
 
 @Entity
-@Table(name = "friend_list")
+@Table(
+        name = "friend_list",
+        uniqueConstraints = {
+            @UniqueConstraint(
+                    columnNames = {"user_id", "friend_id"}
+            )
+        }
+)
 public class FriendList {
-    
+
     @Id
     @Column(name = "id")
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private int id;
 
-    @ManyToOne
-    @JoinColumn(name = "user_id")
+    @ManyToOne(optional = false)
+    @JoinColumn(name = "user_id", nullable = false)
     private User userId;
 
-    @ManyToOne
-    @JoinColumn(name = "friend_id")
+    @ManyToOne(optional = false)
+    @JoinColumn(name = "friend_id", nullable = false)
     private User friendId;
 
     @Enumerated(EnumType.STRING)
@@ -88,5 +96,5 @@ public class FriendList {
     public void setDisplayName(String displayName) {
         this.displayName = displayName;
     }
-    
+
 }

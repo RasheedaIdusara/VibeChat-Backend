@@ -13,28 +13,28 @@ import javax.persistence.Table;
 
 @Entity
 @Table(name = "chat")
-public class Chat extends BaseEntity{
-    
+public class Chat extends BaseEntity {
+
     @Id
     @Column(name = "id")
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private int id;
-    @ManyToOne
-    @JoinColumn(name = "from_user")
+    @ManyToOne(optional = false)
+    @JoinColumn(name = "from_user", nullable = false)
     private User from;
 
     @Column(name = "message", columnDefinition = "LONGTEXT", nullable = false)
     private String message;
 
-    @ManyToOne
-    @JoinColumn(name = "to_user")
+    @ManyToOne(optional = false)
+    @JoinColumn(name = "to_user", nullable = false)
     private User to;
 
     @Column(name = "files", nullable = false, columnDefinition = "LONGTEXT")
     private String files;
 
     @Enumerated(EnumType.STRING)
-    @Column(name = "status", length = 30)
+    @Column(name = "status", length = 30, nullable = false)
     private Status status = Status.SENT;
 
     public Chat() {
@@ -95,7 +95,5 @@ public class Chat extends BaseEntity{
     public void setStatus(Status status) {
         this.status = status;
     }
-    
-    
-    
+
 }

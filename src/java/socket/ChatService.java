@@ -3,10 +3,11 @@ package socket;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import entity.Chat;
+import dto.ChatDTO;
+import org.hibernate.LockMode;
 import entity.FriendList;
 import entity.Status;
 import entity.User;
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
@@ -17,84 +18,223 @@ import java.util.concurrent.ConcurrentHashMap;
 import javax.websocket.Session;
 import org.hibernate.Criteria;
 import org.hibernate.Transaction;
-import org.hibernate.criterion.Criterion;
 import org.hibernate.criterion.Order;
 import org.hibernate.criterion.Restrictions;
 import util.HibernateUtil;
+import service.AuthTokenService;
+import javax.websocket.CloseReason;
 
 /**
  * * * * @author HP
  */
 public class ChatService {
 
-    private static final ConcurrentHashMap<Integer, Session> SESSIONS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, Connection> SESSIONS = new ConcurrentHashMap<>();
     private static final Gson GSON = new GsonBuilder().setDateFormat("yyyy-MM-dd' 'HH:mm:ss").create();
     public static final String URL = "https://49dda6b726ca.ngrok-free.app";
 
-    public static void register(int userId, Session session) {
-        ChatService.SESSIONS.put(userId, session);
-    }
+    private static final AuthTokenService AUTH_SERVICE
+            = new AuthTokenService();
 
-    public static void unregister(int userId) {
-        SESSIONS.remove(userId);
-    }
+    private static class Connection {
 
-    public static void sendToUser(int userId, Object payload) {
-        Session ws = SESSIONS.get(userId);
-        if (ws != null && ws.isOpen()) {
-            try {
-                System.out.println(GSON.toJson(payload));
-                ws.getBasicRemote().sendText(GSON.toJson(payload));
-            } catch (IOException e) {
-                e.printStackTrace();
-            }
+        final Session session;
+        final String token;
+
+        Connection(Session session, String token) {
+            this.session = session;
+            this.token = token;
         }
     }
 
-    public static List<ChatSummary> getFriendChatsForUser(int userId) {
+// ================= REGISTER =================
+    public static void register(
+            int userId,
+            Session session,
+            String token
+    ) {
+        SESSIONS.put(
+                userId,
+                new Connection(session, token)
+        );
+    }
+
+// ================= UNREGISTER =================
+    public static void unregister(
+            int userId,
+            Session session
+    ) {
+        SESSIONS.computeIfPresent(
+                userId,
+                (id, connection)
+                -> connection.session == session
+                        ? null
+                        : connection
+        );
+    }
+
+// ================= SEND TO USER =================
+    public static void sendToUser(
+            int userId,
+            Object payload
+    ) {
+
+        Connection connection = SESSIONS.get(userId);
+
+        if (connection == null
+                || !connection.session.isOpen()) {
+            return;
+        }
+
+        Session ws = connection.session;
+
         try {
-            org.hibernate.Session session = HibernateUtil.getSessionFactory().openSession();
-            Criteria c1 = session.createCriteria(Chat.class);
-            Criterion rest1 = Restrictions.or(Restrictions.eq("from.id", userId), Restrictions.eq("to.id", userId));
-            c1.add(rest1);
-            c1.addOrder(Order.desc("updatedAt"));
+
+            // Validate the recipient's authentication token
+            Integer verifiedId
+                    = AUTH_SERVICE.validateToken(
+                            connection.token
+                    );
+
+            if (verifiedId == null
+                    || verifiedId.intValue() != userId) {
+
+                ws.close(new CloseReason(
+                        CloseReason.CloseCodes.VIOLATED_POLICY,
+                        "Session expired"
+                ));
+
+                return;
+            }
+
+            String json = GSON.toJson(payload);
+
+            synchronized (ws) {
+
+                if (ws.isOpen()
+                        && SESSIONS.get(userId) == connection) {
+
+                    ws.getBasicRemote().sendText(json);
+                }
+            }
+
+        } catch (Exception e) {
+
+            System.err.println(
+                    "WebSocket message delivery failed"
+            );
+        }
+    }
+
+    public static List<ChatSummary> getFriendChatsForUser(
+            int userId
+    ) {
+
+        org.hibernate.Session s = null;
+
+        try {
+
+            s = HibernateUtil
+                    .getSessionFactory()
+                    .openSession();
+
+            Criteria c1 = s.createCriteria(Chat.class);
+
+            c1.add(Restrictions.or(
+                    Restrictions.eq("from.id", userId),
+                    Restrictions.eq("to.id", userId)
+            ));
+
+            c1.addOrder(Order.desc("createdAt"));
+
             List<Chat> chats = c1.list();
-            Map<Integer, ChatSummary> map = new LinkedHashMap<>();
 
-            if (!chats.isEmpty()) {
-                int unread = 0;
+            Map<Integer, Chat> latestChats
+                    = new LinkedHashMap<>();
 
-                for (Chat chat : chats) {
-                    User friend = chat.getFrom().getId() == userId ? chat.getTo() : chat.getFrom();
-                    if (!map.containsKey(friend.getId())) {
-                        String profileImage = ChatService.URL + "/VibeChat/profile-images/" + friend.getId() + "/profile1.png";
-                        unread += 0;
-                        map.put(friend.getId(), new ChatSummary(friend.getId(), friend != null ? friend.getFirstName() + " " + friend.getLastName() : friend.getContactNo(), chat.getMessage(), chat.getUpdatedAt(), unread, profileImage));
-                    }
+            Map<Integer, Integer> unreadCounts
+                    = new HashMap<>();
+
+            for (Chat chat : chats) {
+
+                User friend
+                        = chat.getFrom().getId() == userId
+                        ? chat.getTo()
+                        : chat.getFrom();
+
+                int friendId = friend.getId();
+
+                // Keep the latest message for each friend
+                if (!latestChats.containsKey(friendId)) {
+                    latestChats.put(friendId, chat);
                 }
 
+                // Count incoming unread messages
+                if (chat.getTo().getId() == userId
+                        && (chat.getStatus() == Status.SENT
+                        || chat.getStatus() == Status.DELIVERED)) {
+
+                    unreadCounts.put(
+                            friendId,
+                            unreadCounts.getOrDefault(
+                                    friendId, 0
+                            ) + 1
+                    );
+                }
             }
 
-            return new ArrayList<>(map.values());
+            List<ChatSummary> result = new ArrayList<>();
+
+            for (Map.Entry<Integer, Chat> entry
+                    : latestChats.entrySet()) {
+
+                int friendId = entry.getKey();
+
+                Chat chat = entry.getValue();
+
+                User friend
+                        = chat.getFrom().getId() == userId
+                        ? chat.getTo()
+                        : chat.getFrom();
+
+                String friendName
+                        = friend.getFirstName()
+                        + " "
+                        + friend.getLastName();
+
+                String profileImage
+                        = ProfileService.getProfileUrl(friendId);
+
+                int unread
+                        = unreadCounts.getOrDefault(friendId, 0);
+
+                result.add(new ChatSummary(
+                        friendId,
+                        friendName,
+                        chat.getMessage(),
+                        chat.getCreatedAt(),
+                        unread,
+                        profileImage
+                ));
+            }
+
+            return result;
+
         } catch (Exception e) {
-            throw new RuntimeException("Data fetch failed");
+
+            throw new RuntimeException(
+                    "Data fetch failed", e
+            );
+
+        } finally {
+
+            if (s != null && s.isOpen()) {
+                s.close();
+            }
         }
     }
 
-    public static void deliverChat(Chat chat) {
-        org.hibernate.Session session = HibernateUtil.getSessionFactory().openSession();
-        Transaction tr = session.beginTransaction();
-        session.persist(chat);
-        tr.commit();
-        session.close();
-        Map<String, Object> envelope = new HashMap<>();
-        envelope.put("type", "chat");
-        envelope.put("payload", chat);
-        sendToUser(chat.getTo().getId(), envelope);
-        sendToUser(chat.getFrom().getId(), envelope);
-        sendToUser(chat.getTo().getId(), friendListEnvelope(getFriendChatsForUser(chat.getTo().getId())));
-        sendToUser(chat.getFrom().getId(), friendListEnvelope(getFriendChatsForUser(chat.getFrom().getId())));
-    }
+   
 
     public static Map<String, Object> friendListEnvelope(List<ChatSummary> list) {
         Map<String, Object> envelope = new HashMap<>();
@@ -104,10 +244,21 @@ public class ChatService {
     }
 
     public static List<Chat> getChatHistory(int userId, int friendId) {
-        org.hibernate.Session session = HibernateUtil.getSessionFactory().openSession();
+
+        org.hibernate.Session s = null;
+        Transaction tr = null;
+
         try {
-            Criteria c = session.createCriteria(Chat.class);
-            c.add(Restrictions.or(
+
+            s = HibernateUtil
+                    .getSessionFactory()
+                    .openSession();
+
+            tr = s.beginTransaction();
+
+            Criteria c1 = s.createCriteria(Chat.class);
+
+            c1.add(Restrictions.or(
                     Restrictions.and(
                             Restrictions.eq("from.id", userId),
                             Restrictions.eq("to.id", friendId)
@@ -117,92 +268,284 @@ public class ChatService {
                             Restrictions.eq("to.id", userId)
                     )
             ));
-            c.addOrder(Order.desc("createdAt"));
-            List<Chat> list = c.list();
 
-            Transaction tr = session.beginTransaction();
+            c1.addOrder(Order.desc("createdAt"));
 
-            for (Chat chat : list) {
+            List<Chat> chats = c1.list();
 
-                if (chat.getFrom().getId() == friendId
-                        && chat.getTo().getId() == userId
-                        && chat.getStatus().equals(Status.DELIVERED)) {
-                    chat.setStatus(Status.READ);
-                    session.update(chat);
-                }
+            for (Chat chat : chats) {
+
+                org.hibernate.Hibernate.initialize(
+                        chat.getFrom()
+                );
+
+                org.hibernate.Hibernate.initialize(
+                        chat.getTo()
+                );
             }
-            tr.commit();
-            return list;
-        } finally {
-            session.close();
-        }
 
+            tr.commit();
+
+            return chats;
+
+        } catch (RuntimeException e) {
+
+            if (tr != null && tr.isActive()) {
+                tr.rollback();
+            }
+
+            throw e;
+
+        } finally {
+
+            if (s != null && s.isOpen()) {
+                s.close();
+            }
+        }
     }
 
     public static Map<String, Object> singleChatEnvelope(List<Chat> chats) {
         Map<String, Object> envelope = new HashMap<>();
         envelope.put("type", "single_chat");
-        envelope.put("payload", chats);
+        List<ChatDTO> chatDTOs = new ArrayList<>();
+        for (Chat chat : chats) {
+            chatDTOs.add(new ChatDTO(chat));
+        }
+        envelope.put("payload", chatDTOs);
 
         return envelope;
     }
-    
-    public static void saveNewChat(int userId, int friendId, String message) {
 
-        org.hibernate.Session s = HibernateUtil.getSessionFactory().openSession();
-        Transaction tr = s.beginTransaction();
-        User me = (User) s.get(User.class, userId);
-        User friend = (User) s.get(User.class, friendId);
+    public static void saveNewChat(int userId,int friendId,String message) {
+        saveNewChat(
+                userId,
+                friendId,
+                message,
+                "new_message"
+        );
+    }
 
-        Criteria c1 = s.createCriteria(FriendList.class);
-        // see if I have a friend
-        c1.add(Restrictions.and(Restrictions.eq("userId", me), Restrictions.eq("friendId", friend)));
-        FriendList fl1 = (FriendList) c1.uniqueResult();
-        if (fl1 == null) {
-            FriendList friend1 = new FriendList();
-            friend1.setFriendId(friend);
-            friend1.setUserId(me);
-            friend1.setStatus(Status.ACTIVE);
-            s.save(friend1);
+    public static void saveNewChat(
+            int userId,
+            int friendId,
+            String message,
+            String eventType
+    ) {
+
+        if (userId <= 0 || friendId <= 0
+                || userId == friendId
+                || message == null
+                || message.trim().isEmpty()
+                || message.length() > 10000) {
+
+            throw new IllegalArgumentException(
+                    "Invalid chat message"
+            );
         }
 
-        Criteria c2 = s.createCriteria(FriendList.class);
-        c2.add(Restrictions.and(Restrictions.eq("userId", friend), Restrictions.eq("friendId", me)));
-        FriendList fl2 = (FriendList) c2.uniqueResult();
-        if (fl2 == null) {
-            FriendList friend1 = new FriendList();
-            friend1.setFriendId(me);
-            friend1.setUserId(friend);
-            friend1.setStatus(Status.ACTIVE);
-            s.save(friend1);
+        org.hibernate.Session s = null;
+        Transaction tr = null;
+
+        ChatDTO chatDTO;
+
+        try {
+
+            s = HibernateUtil
+                    .getSessionFactory()
+                    .openSession();
+
+            tr = s.beginTransaction();
+
+            // Lock both users in a consistent order
+            User first = (User) s.get(
+                    User.class,
+                    Math.min(userId, friendId),
+                    org.hibernate.LockMode.PESSIMISTIC_WRITE
+            );
+
+            User second = (User) s.get(
+                    User.class,
+                    Math.max(userId, friendId),
+                    org.hibernate.LockMode.PESSIMISTIC_WRITE
+            );
+
+            if (first == null || second == null) {
+
+                throw new IllegalArgumentException(
+                        "User not found"
+                );
+            }
+
+            User me
+                    = first.getId() == userId
+                    ? first : second;
+
+            User friend
+                    = first.getId() == friendId
+                    ? first : second;
+
+            // Create friend relationships if necessary
+            ensureFriend(s, me, friend);
+            ensureFriend(s, friend, me);
+
+            // Create new message
+            Date now = new Date();
+
+            Chat chat = new Chat();
+
+            chat.setFrom(me);
+            chat.setTo(friend);
+            chat.setMessage(message.trim());
+            chat.setCreatedAt(now);
+            chat.setUpdatedAt(now);
+            chat.setFiles("FILE:");
+            chat.setStatus(Status.SENT);
+
+            s.save(chat);
+            chatDTO = new ChatDTO(chat);
+
+            tr.commit();
+
+        } catch (RuntimeException e) {
+
+            if (tr != null && tr.isActive()) {
+                tr.rollback();
+            }
+
+            throw e;
+
+        } finally {
+
+            if (s != null && s.isOpen()) {
+                s.close();
+            }
         }
 
-        Chat chat = new Chat();
-        chat.setFrom(me);
-        chat.setTo(friend);
-        chat.setMessage(message);
-        chat.setCreatedAt(new Date());
-        chat.setUpdatedAt(new Date());
-        chat.setFiles("FILE:");
-        s.save(chat);
-        tr.commit();
-        s.close();
+        // Notify both users after the transaction succeeds
+        Map<String, Object> envelope = new HashMap<>();
 
-        Map<String, Object> envelope = new HashMap();
-        envelope.put("type", "new_message");
-        envelope.put("payload", chat);
+        envelope.put("type", eventType);
+        envelope.put("payload", chatDTO);
 
-        // Update both side -> SingleChatScreen
-        ChatService.sendToUser(chat.getFrom().getId(), envelope); // from single chat
-        ChatService.sendToUser(chat.getTo().getId(), envelope); // to single chat
+        sendToUser(userId, envelope);
+        sendToUser(friendId, envelope);
 
-        //Update both side -> HomeChatList
-        List<ChatSummary> fromList = ChatService.getFriendChatsForUser(chat.getFrom().getId());//from List
-        List<ChatSummary> toList = ChatService.getFriendChatsForUser(chat.getTo().getId()); // toList
-        Map<String, Object> fromMap = ChatService.friendListEnvelope(fromList); // from
-        Map<String, Object> toMap = ChatService.friendListEnvelope(toList); //to
+        sendToUser(
+                userId,
+                friendListEnvelope(
+                        getFriendChatsForUser(userId)
+                )
+        );
 
-        ChatService.sendToUser(chat.getFrom().getId(), fromMap); // update from home chat
-        ChatService.sendToUser(chat.getTo().getId(), toMap); // update to home chat
+        sendToUser(
+                friendId,
+                friendListEnvelope(
+                        getFriendChatsForUser(friendId)
+                )
+        );
+    }
+
+// ================= FRIEND RELATIONSHIP =================
+    private static void ensureFriend(
+            org.hibernate.Session s,
+            User me,
+            User friend
+    ) {
+
+        Criteria criteria = s.createCriteria(
+                FriendList.class
+        );
+
+        criteria.add(Restrictions.eq("userId", me));
+        criteria.add(Restrictions.eq("friendId", friend));
+
+        criteria.setMaxResults(1);
+
+        FriendList existing
+                = (FriendList) criteria.uniqueResult();
+
+        if (existing == null) {
+
+            FriendList relationship = new FriendList();
+
+            relationship.setUserId(me);
+            relationship.setFriendId(friend);
+
+            relationship.setDisplayName(
+                    friend.getFirstName()
+                    + " "
+                    + friend.getLastName()
+            );
+
+            relationship.setStatus(Status.ACTIVE);
+
+            s.save(relationship);
+        }
+    }
+
+    // ================= MESSAGE ACKNOWLEDGEMENT =================
+    public static void updateMessageStatus(int userId, int messageId,
+            Status newStatus) {
+        if (userId <= 0 || messageId <= 0
+                || (newStatus != Status.DELIVERED && newStatus != Status.READ)) {
+            return;
+        }
+
+        org.hibernate.Session s = null;
+        Transaction tr = null;
+        int senderId;
+        int receiverId;
+        Status effectiveStatus;
+        try {
+            s = HibernateUtil.getSessionFactory().openSession();
+            tr = s.beginTransaction();
+            Chat chat = (Chat) s.get(Chat.class, messageId,
+                    LockMode.PESSIMISTIC_WRITE);
+            // Only the authenticated recipient may acknowledge the message.
+            if (chat == null || chat.getTo().getId() != userId) {
+                tr.commit();
+                return;
+            }
+            Status current = chat.getStatus();
+            if (current != Status.SENT && current != Status.DELIVERED
+                    && current != Status.READ) {
+                tr.commit();
+                return;
+            }
+            if (current == Status.SENT
+                    || (current == Status.DELIVERED && newStatus == Status.READ)) {
+                chat.setStatus(newStatus);
+                chat.setUpdatedAt(new Date());
+            }
+            // Return current status even on repeated acknowledgements.
+            effectiveStatus = chat.getStatus();
+            senderId = chat.getFrom().getId();
+            receiverId = chat.getTo().getId();
+            tr.commit();
+        } catch (RuntimeException e) {
+            if (tr != null && tr.isActive()) {
+                tr.rollback();
+            }
+            throw e;
+        } finally {
+            if (s != null && s.isOpen()) {
+                s.close();
+            }
+        }
+
+        Map<String, Object> payload = new HashMap<>();
+        payload.put("id", messageId);
+        payload.put("status", effectiveStatus);
+        payload.put("fromId", senderId);
+        payload.put("toId", receiverId);
+        Map<String, Object> envelope = new HashMap<>();
+        envelope.put("type", "message_status");
+        envelope.put("payload", payload);
+        sendToUser(senderId, envelope);
+        sendToUser(receiverId, envelope);
+        if (effectiveStatus == Status.READ) {
+            sendToUser(receiverId,
+                    friendListEnvelope(getFriendChatsForUser(receiverId)));
+        }
     }
 }

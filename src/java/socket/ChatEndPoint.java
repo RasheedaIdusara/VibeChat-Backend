@@ -2,142 +2,559 @@ package socket;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
-import com.google.gson.internal.LinkedTreeMap;
+
 import entity.Chat;
 import entity.Status;
 import entity.User;
-import java.util.Date;
+
+import java.io.IOException;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+
+import javax.websocket.CloseReason;
 import javax.websocket.OnClose;
 import javax.websocket.OnError;
 import javax.websocket.OnMessage;
 import javax.websocket.OnOpen;
 import javax.websocket.Session;
 import javax.websocket.server.ServerEndpoint;
-import static socket.ChatService.friendListEnvelope;
-import util.HibernateUtil;
 
-/**
- *
- * @author HP
- */
+import service.AuthTokenService;
+
 @ServerEndpoint(value = "/chat")
 public class ChatEndPoint {
 
     private static final Gson GSON = new Gson();
-    private int userId;
 
+    private final AuthTokenService authService
+            = new AuthTokenService();
+
+    private int userId = 0;
+
+    private String authToken;
+
+    // Track the current connection for each user
+    private static final Map<Integer, Session> ACTIVE
+            = new HashMap<>();
+
+    private static final Object REGISTRY_LOCK
+            = new Object();
+
+    // ================= ON OPEN =================
     @OnOpen
     public void onOpen(Session session) {
 
-        String query = session.getQueryString();
-        if (query != null && query.startsWith("userId=")) {
+        // Allow 10 seconds of inactivity before authentication
+        session.setMaxIdleTimeout(10000);
 
-            userId = Integer.parseInt(query.substring("userId=".length()));
-            ChatService.register(userId, session);
-            UserService.updateLogInStatus(userId);
+        session.setMaxTextMessageBufferSize(65536);
+
+        System.out.println(
+                "WebSocket waiting for authentication"
+        );
+    }
+
+    // ================= AUTHENTICATION =================
+    private void authenticate(
+            Map<String, Object> map,
+            Session session
+    ) throws IOException {
+
+        String token = getString(map.get("token"));
+
+        Integer verifiedUserId
+                = authService.validateToken(token);
+
+        // Validate authentication token
+        if (verifiedUserId == null || verifiedUserId <= 0) {
+
+            session.close(new CloseReason(
+                    CloseReason.CloseCodes.VIOLATED_POLICY,
+                    "Authentication failed"
+            ));
+
+            return;
         }
 
-    }
-
-    @OnClose
-    public void onClose(Session session) {
-        if (userId > 0) { // userId != null
-            ChatService.unregister(userId);
-
-        }
-    }
-
-    @OnError
-    public void onError(Session session, Throwable throwable) {
-
-        throwable.printStackTrace();
-    }
-
-    @OnMessage
-    public void onMessage(String message, Session session) {
+        Session previousSession = null;
 
         try {
 
-            Map<String, Object> map = ChatEndPoint.GSON.fromJson(message, Map.class);
-            String type = (String) map.get("type");
-            switch (type) {
-                case "send_chat": {
-                    int fromId = (int) map.get("fromId");
-                    int toId = (int) map.get("toId");
-                    String chatText = (String) map.get("message");
-                    org.hibernate.Session s = HibernateUtil.getSessionFactory().openSession();
-                    User fromUser = (User) s.get(User.class, fromId);
-                    User toUser = (User) s.get(User.class, toId);
+            synchronized (session) {
 
-                    if (fromUser != null && toUser != null) {
-                        Chat chat = new Chat(fromUser, chatText, toUser, "", Status.SENT);
-                        chat.setCreatedAt(new Date());
-                        chat.setUpdatedAt(new Date());
-                        ChatService.deliverChat(chat);
+                synchronized (REGISTRY_LOCK) {
+
+                    UserService.updateLogInStatus(verifiedUserId);
+
+                    this.userId = verifiedUserId;
+                    this.authToken = token;
+
+                    previousSession = ACTIVE.get(userId);
+
+                    ChatService.register(
+                            userId,
+                            session,
+                            token
+                    );
+
+                    ACTIVE.put(userId, session);
+                }
+
+                session.setMaxIdleTimeout(0);
+
+                // Send authentication success only once
+                JsonObject response = new JsonObject();
+
+                response.addProperty("type", "auth_success");
+                response.addProperty("status", true);
+                response.addProperty("userId", userId);
+
+                session.getBasicRemote().sendText(
+                        GSON.toJson(response)
+                );
+            }
+
+        } finally {
+
+            // Close previous connection outside registry lock
+            if (previousSession != null
+                    && previousSession != session) {
+
+                closeSession(
+                        previousSession,
+                        CloseReason.CloseCodes.NORMAL_CLOSURE,
+                        "Replaced by a new connection"
+                );
+            }
+        }
+
+        System.out.println(
+                "WebSocket authenticated: " + userId
+        );
+    }
+
+    // ================= ON MESSAGE =================
+    @OnMessage
+    public void onMessage(
+            String message,
+            Session session
+    ) {
+
+        try {
+
+            Map<String, Object> map
+                    = GSON.fromJson(message, Map.class);
+
+            if (map == null) {
+                return;
+            }
+
+            String type = getString(map.get("type"));
+
+            // ================= CHECK AUTHENTICATION =================
+            if (userId == 0) {
+
+                if ("authenticate".equals(type)) {
+
+                    authenticate(map, session);
+
+                } else {
+
+                    session.close(new CloseReason(
+                            CloseReason.CloseCodes.VIOLATED_POLICY,
+                            "Authentication required"
+                    ));
+                }
+
+                return;
+            }
+
+            // Check whether this is the current socket
+            boolean isCurrentSession;
+
+            synchronized (REGISTRY_LOCK) {
+                isCurrentSession = ACTIVE.get(userId) == session;
+            }
+
+            if (!isCurrentSession) {
+
+                closeSession(
+                        session,
+                        CloseReason.CloseCodes.VIOLATED_POLICY,
+                        "Inactive connection"
+                );
+
+                return;
+            }
+
+            // Validate token before processing requests
+            Integer verifiedUserId
+                    = authService.validateToken(authToken);
+
+            if (verifiedUserId == null
+                    || verifiedUserId.intValue() != userId) {
+
+                session.close(new CloseReason(
+                        CloseReason.CloseCodes.VIOLATED_POLICY,
+                        "Session expired"
+                ));
+
+                return;
+            }
+
+            if (type == null) {
+                return;
+            }
+
+            // ================= MESSAGE HANDLING =================
+            switch (type) {
+
+                // ================= SEND CHAT =================
+                case "send_chat": {
+
+                    int friendId = getPositiveId(
+                            map.get("toId")
+                    );
+
+                    String messageText = getString(
+                            map.get("message")
+                    );
+
+                    if (messageText == null
+                            || messageText.trim().isEmpty()) {
+                        return;
                     }
 
-                    break;
-                }
-                case "get_chat_list": {
-                    System.out.println("get_chat_list");
-                    ChatService.sendToUser(userId, friendListEnvelope(ChatService.getFriendChatsForUser(userId)));
-                    break;
-                }
-                case "get_single_chat": {
-                    int friendId = (int) ((double) map.get("friendId"));
-                    List<Chat> chats = ChatService.getChatHistory(userId, friendId);
-                    Map<String, Object> envelop = ChatService.singleChatEnvelope(chats);
-                    ChatService.sendToUser(userId, envelop);
-                    ChatService.sendToUser(userId,
-                            ChatService.friendListEnvelope(ChatService.getFriendChatsForUser(userId)));
+                    ChatService.saveNewChat(
+                            userId,
+                            friendId,
+                            messageText,
+                            "chat"
+                    );
+
                     break;
                 }
 
+                // ================= GET CHAT LIST =================
+                case "get_chat_list": {
+
+                    ChatService.sendToUser(
+                            userId,
+                            ChatService.friendListEnvelope(
+                                    ChatService.getFriendChatsForUser(
+                                            userId
+                                    )
+                            )
+                    );
+
+                    break;
+                }
+
+                // ================= GET SINGLE CHAT =================
+                case "get_single_chat": {
+
+                    int friendId = getPositiveId(
+                            map.get("friendId")
+                    );
+
+                    List<Chat> chats
+                            = ChatService.getChatHistory(
+                                    userId,
+                                    friendId
+                            );
+
+                    Map<String, Object> envelope
+                            = ChatService.singleChatEnvelope(chats);
+
+                    envelope.put("friendId", friendId);
+
+                    ChatService.sendToUser(
+                            userId,
+                            envelope
+                    );
+
+                    ChatService.sendToUser(
+                            userId,
+                            ChatService.friendListEnvelope(
+                                    ChatService.getFriendChatsForUser(
+                                            userId
+                                    )
+                            )
+                    );
+
+                    break;
+                }
+
+                // ================= SEND MESSAGE =================
                 case "send_message": {
-                    int friendId = (int) ((double) map.get("toUserId"));
-                    String chat = String.valueOf(map.get("message"));
-                    ChatService.saveNewChat(userId, friendId, chat);
+
+                    int friendId = getPositiveId(
+                            map.get("toUserId")
+                    );
+
+                    String messageText = getString(
+                            map.get("message")
+                    );
+
+                    if (messageText == null
+                            || messageText.trim().isEmpty()) {
+                        return;
+                    }
+
+                    ChatService.saveNewChat(
+                            userId,
+                            friendId,
+                            messageText,
+                            "new_message"
+                    );
+
                     break;
                 }
+
+                // ================= GET FRIEND DATA =================
                 case "get_friend_data": {
-                    int friendId = (int) ((double) map.get("friendId"));
-                    Map<String, Object> envelope = UserService.getFriendData(friendId);
-                    ChatService.sendToUser(userId, envelope);
+
+                    int friendId = getPositiveId(
+                            map.get("friendId")
+                    );
+
+                    Map<String, Object> envelope
+                            = UserService.getFriendData(friendId);
+
+                    ChatService.sendToUser(
+                            userId,
+                            envelope
+                    );
+
                     break;
                 }
+
+                // ================= GET ALL USERS =================
                 case "get_all_users": {
-                    Map<String, Object> envelope = UserService.getAllUsers(userId);
-                    ChatService.sendToUser(userId, envelope);
+
+                    Map<String, Object> envelope
+                            = UserService.getAllUsers(userId);
+
+                    ChatService.sendToUser(
+                            userId,
+                            envelope
+                    );
+
                     break;
                 }
+
+                // ================= SAVE CONTACT =================
                 case "save_new_contact": {
-                    LinkedTreeMap userObject = (LinkedTreeMap) map.get("user"); //com.google.gson.internal
+
+                    Object value = map.get("user");
+
+                    if (!(value instanceof Map)) {
+                        return;
+                    }
+
+                    Map<?, ?> userObject
+                            = (Map<?, ?>) value;
+
+                    String firstName = getString(
+                            userObject.get("firstName")
+                    );
+
+                    String lastName = getString(
+                            userObject.get("lastName")
+                    );
+
+                    String countryCode = getString(
+                            userObject.get("countryCode")
+                    );
+
+                    String contactNo = getString(
+                            userObject.get("contactNo")
+                    );
+
+                    if (firstName == null
+                            || lastName == null
+                            || countryCode == null
+                            || contactNo == null) {
+
+                        return;
+                    }
+
                     User user = new User(
-                            String.valueOf(userObject.get("firstName")),
-                            String.valueOf(userObject.get("lastName")),
-                            String.valueOf(userObject.get("countryCode")),
-                            String.valueOf(userObject.get("contactNo")));
-                    Map<String, Object> envelope = UserService.saveNewContact(userId, user);
-                    ChatService.sendToUser(userId, envelope);
-                    Map<String, Object> e = UserService.getAllUsers(userId);
-                    ChatService.sendToUser(userId, e);
+                            firstName,
+                            lastName,
+                            countryCode,
+                            contactNo
+                    );
+
+                    Map<String, Object> envelope
+                            = UserService.saveNewContact(
+                                    userId,
+                                    user
+                            );
+
+                    ChatService.sendToUser(
+                            userId,
+                            envelope
+                    );
+
+                    ChatService.sendToUser(
+                            userId,
+                            UserService.getAllUsers(userId)
+                    );
+
                     break;
                 }
+
+                // ================= GET MY PROFILE =================
                 case "set_user_profile": {
-                    Map<String, Object> envelope = UserService.getMyProfileData(userId);
-                    ChatService.sendToUser(userId, envelope);
+
+                    Map<String, Object> envelope
+                            = UserService.getMyProfileData(
+                                    userId
+                            );
+
+                    ChatService.sendToUser(
+                            userId,
+                            envelope
+                    );
+
                     break;
                 }
-                default:
-                    System.out.println("Ignore unknown client type:" + type);
+
+                case "message_delivered": {
+                    int messageId = getPositiveId(map.get("messageId"));
+                    ChatService.updateMessageStatus(userId, messageId, Status.DELIVERED);
+                    break;
+                }
+
+                case "message_read": {
+                    int messageId = getPositiveId(map.get("messageId"));
+                    ChatService.updateMessageStatus(userId, messageId, Status.READ);
+                    break;
+                }
+
+                default: {
+
+                    System.out.println(
+                            "Unknown WebSocket message type"
+                    );
+
+                    break;
+                }
             }
 
         } catch (Exception e) {
-            e.printStackTrace();
-        }
 
+            System.err.println(
+                    "WebSocket request failed: "
+                    + e.getClass().getSimpleName()
+            );
+
+            closeSession(
+                    session,
+                    CloseReason.CloseCodes.UNEXPECTED_CONDITION,
+                    "Request failed"
+            );
+        }
     }
 
+    // ================= ON CLOSE =================
+    @OnClose
+    public void onClose(Session session) {
+
+        synchronized (REGISTRY_LOCK) {
+
+            if (userId > 0
+                    && ACTIVE.get(userId) == session) {
+
+                ACTIVE.remove(userId);
+
+                ChatService.unregister(
+                        userId,
+                        session
+                );
+
+                UserService.updateLogOutStatus(userId);
+            }
+        }
+
+        authToken = null;
+
+        System.out.println(
+                "WebSocket disconnected: " + userId
+        );
+    }
+
+    // ================= ON ERROR =================
+    @OnError
+    public void onError(
+            Session session,
+            Throwable throwable
+    ) {
+
+        System.err.println(
+                "WebSocket connection error"
+        );
+
+        closeSession(
+                session,
+                CloseReason.CloseCodes.UNEXPECTED_CONDITION,
+                "Connection error"
+        );
+    }
+
+    // ================= UTILITY METHODS =================
+    private String getString(Object value) {
+
+        return value instanceof String
+                ? (String) value
+                : null;
+    }
+
+    private int getPositiveId(Object value) {
+
+        if (!(value instanceof Number)) {
+
+            throw new IllegalArgumentException(
+                    "Invalid user ID"
+            );
+        }
+
+        double number = ((Number) value).doubleValue();
+
+        if (number <= 0
+                || number > Integer.MAX_VALUE
+                || number != Math.floor(number)) {
+
+            throw new IllegalArgumentException(
+                    "Invalid user ID"
+            );
+        }
+
+        return (int) number;
+    }
+
+    private void closeSession(
+            Session session,
+            CloseReason.CloseCode code,
+            String reason
+    ) {
+
+        try {
+
+            if (session != null && session.isOpen()) {
+
+                session.close(
+                        new CloseReason(code, reason)
+                );
+            }
+
+        } catch (IOException e) {
+
+            System.err.println(
+                    "Unable to close WebSocket"
+            );
+        }
+    }
 }

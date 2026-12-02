@@ -48,7 +48,6 @@ public class SignInController extends HttpServlet {
         try {
 
             // ================= VALIDATION =================
-
             if (isEmpty(countryCode)) {
 
                 responseObject.addProperty(
@@ -79,7 +78,6 @@ public class SignInController extends HttpServlet {
                     System.getenv("VIBECHAT_OTP_DEV_MODE"))) {
 
                 // SMS delivery is not implemented yet
-
                 response.setStatus(
                         HttpServletResponse.SC_SERVICE_UNAVAILABLE
                 );
@@ -92,7 +90,6 @@ public class SignInController extends HttpServlet {
             } else {
 
                 // ================= FIND USER =================
-
                 Integer userId = findUserId(
                         countryCode,
                         contactNo
@@ -101,28 +98,31 @@ public class SignInController extends HttpServlet {
                 if (userId != null) {
 
                     // ================= GENERATE OTP =================
-
                     String otp = otpService.createOTP(userId);
 
                     // DEVELOPMENT ONLY
                     // Set a debugger breakpoint on the next line
                     // and inspect the local otp variable.
-
                     log("Development OTP generated. SMS not sent.");
+
+                    // Local development testing only
+                    if ("true".equalsIgnoreCase(
+                            System.getenv("VIBECHAT_OTP_DEV_MODE"))) {
+
+                        System.out.println("DEV OTP: " + otp);
+                    }
 
                     // TODO: Integrate SMS delivery service
                 }
 
                 // Generic response to avoid exposing
                 // whether a phone number is registered
-
                 setAcceptedResponse(responseObject);
             }
 
         } catch (OTPService.RateLimitException e) {
 
             // Do not reveal account existence through rate-limit errors
-
             setAcceptedResponse(responseObject);
 
         } catch (Exception e) {
@@ -147,7 +147,6 @@ public class SignInController extends HttpServlet {
     }
 
     // ================= FIND REGISTERED USER =================
-
     private Integer findUserId(
             String countryCode,
             String contactNo
@@ -188,7 +187,6 @@ public class SignInController extends HttpServlet {
     }
 
     // ================= GENERIC RESPONSE =================
-
     private void setAcceptedResponse(JsonObject responseObject) {
 
         responseObject.addProperty("status", true);
@@ -200,7 +198,6 @@ public class SignInController extends HttpServlet {
     }
 
     // ================= NULL VALIDATION =================
-
     private boolean isEmpty(String value) {
 
         return value == null || value.trim().isEmpty();
